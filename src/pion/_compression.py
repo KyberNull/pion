@@ -317,14 +317,15 @@ def pack_uint4(indices: torch.Tensor) -> torch.Tensor:
     Layout: ``byte[i] = idx[2*i] | (idx[2*i + 1] << 4)``. Odd-length inputs are
     zero-padded in the upper nibble of the final byte; callers pass the original
     ``numel`` to :func:`unpack_uint4` to recover the exact length.
+
+    Masks inputs to the low 4 bits (``& 0x0F``) without a host-syncing bounds
+    check so the hot path stays ``torch.compile`` graph-break-free.
     """
     flat = indices.reshape(-1)
     if flat.numel() == 0:
         return torch.empty(0, device=indices.device, dtype=torch.uint8)
-    if int(flat.min().item()) < 0 or int(flat.max().item()) > 15:
-        raise ValueError("pack_uint4 expects indices in [0, 15].")
 
-    u8 = flat.to(dtype=torch.uint8)
+    u8 = flat.to(dtype=torch.uint8) & 0x0F
     if u8.numel() % 2 == 1:
         u8 = torch.cat([u8, torch.zeros(1, device=u8.device, dtype=torch.uint8)], dim=0)
     pairs = u8.view(-1, 2)

@@ -21,7 +21,7 @@ Core idea:
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -217,7 +217,7 @@ def adamw_step(
     g: torch.Tensor,
     exp_avg: torch.Tensor,
     exp_avg_sq: torch.Tensor,
-    step: int,
+    step: Union[int, torch.Tensor],
     lr: float,
     beta1: float,
     beta2: float,
@@ -228,15 +228,24 @@ def adamw_step(
 
     Used for all non-Pion parameters (1D biases/norms, embeddings, LM heads, and
     any parameters marked with ``_pion_skip = True`` or ``use_pion=False``).
+    Accepts either a Python ``int`` or a 0-D ``torch.Tensor`` ``step``; passing
+    a tensor avoids ``torch.compile`` recompilations on every step.
     """
     gf = g.float()
     exp_avg.mul_(beta1).add_(gf, alpha=1.0 - beta1)
     exp_avg_sq.mul_(beta2).addcmul_(gf, gf, value=1.0 - beta2)
 
-    bias_correction1 = 1.0 - beta1**step
-    bias_correction2 = 1.0 - beta2**step
-    step_size = lr / bias_correction1
-    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+    if isinstance(step, torch.Tensor):
+        step_f = step.to(dtype=torch.float32)
+        bias_correction1 = 1.0 - (beta1**step_f)
+        bias_correction2 = 1.0 - (beta2**step_f)
+        step_size = lr / bias_correction1
+        denom = (exp_avg_sq.sqrt() / bias_correction2.sqrt()).add_(eps)
+    else:
+        bias_correction1 = 1.0 - beta1**step
+        bias_correction2 = 1.0 - beta2**step
+        step_size = lr / bias_correction1
+        denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
 
     if weight_decay != 0.0:
         p.data.mul_(1.0 - lr * weight_decay)

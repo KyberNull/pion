@@ -538,6 +538,14 @@ class Pion(Optimizer):
         adamw_lr: Optional override learning rate for automatically routed AdamW params.
         adamw_weight_decay: Optional override weight decay for AdamW params.
 
+    ``torch.compile`` usage:
+        The hot path avoids host-syncing ``.item()`` calls (except on step 1
+        initialization or when ``codebook_refresh_interval > 0``) and stores
+        ``state["step"]`` as a 0-D ``int64`` tensor (and ``alt_in`` as a 2-state
+        bool for ``update_side="alternate"``) to avoid per-step recompilations.
+        Run one eager warmup step to initialize lazy optimizer state, then call
+        ``torch.compile(opt.step)``.
+
     Example:
         >>> tag_parameters_for_pion(model, head_dim=64)
         >>> opt = Pion(
@@ -673,29 +681,40 @@ class Pion(Optimizer):
         if preserve_ctx is not None:
             with preserve_ctx(True):
                 super().load_state_dict(state_dict)
-            return
-
-        # Fallback for PyTorch versions without preserve_state_dtype_on_load
-        saved_dtypes: Dict[int, Dict[Any, torch.dtype]] = {}
-        saved_state = state_dict.get("state", {})
-        for idx, pstate in saved_state.items():
-            if isinstance(pstate, dict):
-                saved_dtypes[idx] = {
-                    k: v.dtype for k, v in pstate.items() if isinstance(v, torch.Tensor)
-                }
-
-        super().load_state_dict(state_dict)
-
-        param_list = [p for group in self.param_groups for p in group["params"]]
-        for idx, dtype_map in saved_dtypes.items():
-            if idx < len(param_list):
-                p = param_list[idx]
-                pstate = self.state.get(p)
+        else:
+            # Fallback for PyTorch versions without preserve_state_dtype_on_load
+            saved_dtypes: Dict[int, Dict[Any, torch.dtype]] = {}
+            saved_state = state_dict.get("state", {})
+            for idx, pstate in saved_state.items():
                 if isinstance(pstate, dict):
-                    for k, dt in dtype_map.items():
-                        val = pstate.get(k)
-                        if isinstance(val, torch.Tensor) and val.dtype != dt:
-                            pstate[k] = val.to(dtype=dt)
+                    saved_dtypes[idx] = {
+                        k: v.dtype for k, v in pstate.items() if isinstance(v, torch.Tensor)
+                    }
+
+            super().load_state_dict(state_dict)
+
+            param_list = [p for group in self.param_groups for p in group["params"]]
+            for idx, dtype_map in saved_dtypes.items():
+                if idx < len(param_list):
+                    p = param_list[idx]
+                    pstate = self.state.get(p)
+                    if isinstance(pstate, dict):
+                        for k, dt in dtype_map.items():
+                            val = pstate.get(k)
+                            if isinstance(val, torch.Tensor) and val.dtype != dt:
+                                pstate[k] = val.to(dtype=dt)
+
+        # Normalize legacy integer step counts to 0-D int64 tensors on parameter device.
+        for group in self.param_groups:
+            for p in group["params"]:
+                pstate = self.state.get(p)
+                if not isinstance(pstate, dict) or "step" not in pstate:
+                    continue
+                step_val = pstate["step"]
+                if not isinstance(step_val, torch.Tensor):
+                    pstate["step"] = torch.tensor(step_val, dtype=torch.int64, device=p.device)
+                if group.get("use_pion", False) and "alt_in" not in pstate:
+                    pstate["alt_in"] = bool(int(pstate["step"].item()) % 2 == 1)
 
     def _compression_opts(self, group: Dict[str, Any]) -> Tuple[bool, int, bool, int]:
         compress = bool(group.get("compress_state", False))
@@ -717,7 +736,7 @@ class Pion(Optimizer):
         eps = float(group["eps"])
         use_second = bool(group["use_second_momentum"])
         compress, bits, sr, refresh = self._compression_opts(group)
-        step = int(state["step"])
+        step = int(state["step"].item()) if refresh > 0 else 0
         degree = int(group["degree"])
         scaling = group["scaling"]
         lr = float(group["lr"])
@@ -806,7 +825,7 @@ class Pion(Optimizer):
         eps = float(group["eps"])
         use_second = bool(group["use_second_momentum"])
         compress, bits, sr, refresh = self._compression_opts(group)
-        step = int(state["step"])
+        step = int(state["step"].item()) if refresh > 0 else 0
         degree = int(group["degree"])
         scaling = group["scaling"]
         lr = float(group["lr"])
@@ -876,7 +895,7 @@ class Pion(Optimizer):
     ) -> torch.Tensor:
         beta1 = float(group["betas"][0])
         compress, bits, sr, refresh = self._compression_opts(group)
-        step = int(state["step"])
+        step = int(state["step"].item()) if refresh > 0 else 0
         degree = int(group["degree"])
         lr = float(group["lr"])
         lam = float(group["msign_lambda"])
@@ -959,10 +978,16 @@ class Pion(Optimizer):
     ) -> None:
         state = self.state[p]
         if "step" not in state:
-            state["step"] = 0
-        state["step"] += 1
+            state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
+            state["alt_in"] = False
+        state["step"].add_(1)
+        state["alt_in"] = not bool(state.get("alt_in", False))
 
-        side = _effective_side(group["update_side"], int(state["step"]))
+        configured_side = group["update_side"]
+        if configured_side == "alternate":
+            side = "in" if state["alt_in"] else "out"
+        else:
+            side = configured_side
         w_f = p.data.float()
         g_f = grad.float()
 
@@ -1006,10 +1031,10 @@ class Pion(Optimizer):
     ) -> None:
         state = self.state[p]
         if "step" not in state:
-            state["step"] = 0
+            state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
             state["exp_avg"] = torch.zeros_like(p.data, dtype=torch.float32)
             state["exp_avg_sq"] = torch.zeros_like(p.data, dtype=torch.float32)
-        state["step"] += 1
+        state["step"].add_(1)
 
         beta1, beta2 = group["betas"]
         adamw_step(
@@ -1017,7 +1042,7 @@ class Pion(Optimizer):
             grad,
             state["exp_avg"],
             state["exp_avg_sq"],
-            int(state["step"]),
+            state["step"],
             float(group["lr"]),
             float(beta1),
             float(beta2),
