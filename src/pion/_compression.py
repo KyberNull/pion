@@ -77,22 +77,32 @@ def find_period_by_block_variance(
     min_num_blocks: int = DEFAULT_MIN_NUM_BLOCKS,
     eps: float = 1e-12,
     input_is_squared: bool = False,
+    max_elements: int = 262_144,
 ) -> int:
     """Detect block period from squared gradients via adjacent log-block-mean variance.
 
     Mirrors ``Gefen/partitioning.py`` in pure PyTorch on the tensor's own device:
-    for each candidate divisor ``p`` with at least ``min_num_blocks`` blocks,
-    computes ``mean(|diff(log(values_sq + eps).view(-1, p).mean(dim=1))|)`` in
+    for each candidate divisor ``p`` of the full ``numel`` with at least
+    ``min_num_blocks`` blocks, computes
+    ``mean(|diff(log(values_sq + eps).view(-1, p).mean(dim=1))|)`` in
     ``float32`` (avoiding 1/64th FP64 throughput on consumer GPUs) and batches
     the host readback into a single sync after scoring all divisors.
+
+    When ``tensor.numel() > max_elements``, evaluates scores on a contiguous
+    prefix slice of ``max_elements`` elements while still restricting returned
+    periods to exact divisors of the full ``tensor.numel()``.
     Returns ``1`` if no clear periodic block structure is present.
     """
-    values = tensor.detach().reshape(-1).to(dtype=torch.float32)
-    if not input_is_squared:
-        values = values.square()
-    n = values.numel()
+    flat = tensor.detach().reshape(-1)
+    n = flat.numel()
     if n < 2 * min_num_blocks:
         return 1
+
+    sample = flat[:max_elements] if n > max_elements else flat
+    values = sample.to(dtype=torch.float32)
+    if not input_is_squared:
+        values = values.square()
+    sample_n = values.numel()
 
     if input_is_squared and bool(torch.any(values + eps <= 0.0).item()):
         return 1
@@ -103,9 +113,10 @@ def find_period_by_block_variance(
     candidate_periods: List[int] = []
     score_tensors: List[torch.Tensor] = []
     for p in divs:
-        if n // p < min_num_blocks:
+        usable = (sample_n // p) * p
+        if usable // p < min_num_blocks:
             continue
-        block_means = log_values.view(-1, p).mean(dim=1)
+        block_means = log_values[:usable].view(-1, p).mean(dim=1)
         if block_means.numel() < 2:
             continue
         score_tensors.append(torch.abs(block_means[1:] - block_means[:-1]).mean())
