@@ -88,11 +88,12 @@ def matrix_exp_truncated(
     if degree < 1:
         raise ValueError(f"Taylor degree must be >= 1, got {degree}")
 
-    powers = A.clone()
     if left_mult is not None:
-        powers = left_mult @ powers
-    if right_mult is not None:
-        powers = powers @ right_mult
+        powers = left_mult @ A
+    elif right_mult is not None:
+        powers = A @ right_mult
+    else:
+        powers = A.clone()
 
     out = powers.clone()
     for i in range(2, degree + 1):
@@ -205,10 +206,10 @@ def scale_generators_rms(
         base = w @ A_in + A_out @ w
 
     m, n = w.shape
-    fro_norm = base.norm(p="fro")
+    fro_norm = base.float().norm(p="fro")
     alpha = float(lr) * float(rms) * math.sqrt(m * n) / (fro_norm + eps)
-    scaled_in = (alpha * A_in) if A_in is not None else None
-    scaled_out = (alpha * A_out) if A_out is not None else None
+    scaled_in = (A_in * alpha.to(dtype=A_in.dtype)) if A_in is not None else None
+    scaled_out = (A_out * alpha.to(dtype=A_out.dtype)) if A_out is not None else None
     return scaled_in, scaled_out
 
 
