@@ -1012,10 +1012,10 @@ class Pion(Optimizer):
 
         if side in ("both", "in"):
             assert scaled_in is not None
-            w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w)
+            w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w, is_skew=True)
         if side in ("both", "out"):
             assert scaled_out is not None
-            w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w)
+            w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w, is_skew=True)
         return w
 
     def _update_transported_ambient(
@@ -1061,31 +1061,66 @@ class Pion(Optimizer):
         A_in = (-g_in) if g_in is not None else None
         A_out = (-g_out) if g_out is not None else None
 
-        if scaling == "rms":
-            scaled_in, scaled_out = scale_generators_rms(A_in, A_out, w, lr, rms, side)
+        if side == "in" and scaling == "rms" and degree == 2:
+            assert A_in is not None
+            base_w = w @ A_in
+            m_dim, n_dim = w.shape
+            alpha = (float(lr) * float(rms) * (m_dim * n_dim) ** 0.5) / (
+                base_w.float().norm(p="fro") + 1e-12
+            )
+            alpha_w = alpha.to(dtype=work_dtype)
+            scaled_in = A_in * alpha_w
+            p1_w = base_w * alpha_w
+            w = w.add_(torch.addmm(p1_w, p1_w, scaled_in, alpha=0.5))
+            if m.dtype == work_dtype:
+                p1_m = m @ scaled_in
+                m_new = m.add_(torch.addmm(p1_m, p1_m, scaled_in, alpha=0.5))
+            else:
+                E_in = matrix_exp_truncated_identity(scaled_in, degree)
+                m_new = m @ E_in
+        elif side == "out" and scaling == "rms" and degree == 2:
+            assert A_out is not None
+            base_w = A_out @ w
+            m_dim, n_dim = w.shape
+            alpha = (float(lr) * float(rms) * (m_dim * n_dim) ** 0.5) / (
+                base_w.float().norm(p="fro") + 1e-12
+            )
+            alpha_w = alpha.to(dtype=work_dtype)
+            scaled_out = A_out * alpha_w
+            p1_w = base_w * alpha_w
+            w = w.add_(torch.addmm(p1_w, scaled_out, p1_w, alpha=0.5))
+            if m.dtype == work_dtype:
+                p1_m = scaled_out @ m
+                m_new = m.add_(torch.addmm(p1_m, scaled_out, p1_m, alpha=0.5))
+            else:
+                E_out = matrix_exp_truncated_identity(scaled_out, degree)
+                m_new = E_out @ m
         else:
-            scaled_in, scaled_out = A_in, A_out
+            if scaling == "rms":
+                scaled_in, scaled_out = scale_generators_rms(A_in, A_out, w, lr, rms, side)
+            else:
+                scaled_in, scaled_out = A_in, A_out
 
-        if side == "in":
-            assert scaled_in is not None
-            E_in = matrix_exp_truncated_identity(scaled_in, degree)
-            E_in_w = E_in.to(dtype=work_dtype)
-            w = w @ E_in_w
-            m_new = m @ (E_in if m.dtype == torch.float32 else E_in_w)
-        elif side == "out":
-            assert scaled_out is not None
-            E_out = matrix_exp_truncated_identity(scaled_out, degree)
-            E_out_w = E_out.to(dtype=work_dtype)
-            w = E_out_w @ w
-            m_new = (E_out if m.dtype == torch.float32 else E_out_w) @ m
-        else:
-            assert scaled_in is not None and scaled_out is not None
-            w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w)
-            w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w)
-            m_in_s = scaled_in.to(dtype=m.dtype)
-            m_out_s = scaled_out.to(dtype=m.dtype)
-            m_new = m + matrix_exp_truncated(m_in_s, degree, left_mult=m)
-            m_new = m_new + matrix_exp_truncated(m_out_s, degree, right_mult=m_new)
+            if side == "in":
+                assert scaled_in is not None
+                E_in = matrix_exp_truncated_identity(scaled_in, degree)
+                E_in_w = E_in.to(dtype=work_dtype)
+                w = w @ E_in_w
+                m_new = m @ (E_in if m.dtype == torch.float32 else E_in_w)
+            elif side == "out":
+                assert scaled_out is not None
+                E_out = matrix_exp_truncated_identity(scaled_out, degree)
+                E_out_w = E_out.to(dtype=work_dtype)
+                w = E_out_w @ w
+                m_new = (E_out if m.dtype == torch.float32 else E_out_w) @ m
+            else:
+                assert scaled_in is not None and scaled_out is not None
+                w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w)
+                w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w)
+                m_in_s = scaled_in.to(dtype=m.dtype)
+                m_out_s = scaled_out.to(dtype=m.dtype)
+                m_new = m + matrix_exp_truncated(m_in_s, degree, left_mult=m)
+                m_new = m_new + matrix_exp_truncated(m_out_s, degree, right_mult=m_new)
 
         if compress:
             _store_buffer(
@@ -1191,9 +1226,10 @@ class Pion(Optimizer):
                 coeffs=ns_coeffs,
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
+                is_skew=True,
             )
             u_in.mul_(-eta)
-            w = w.add_(matrix_exp_truncated(u_in, degree, left_mult=w))
+            w = w.add_(matrix_exp_truncated(u_in, degree, left_mult=w, is_skew=True))
 
         if side in ("both", "out"):
             _, skew_out = skew_generators(w, g_ema, side="out", scale=0.5)
@@ -1204,9 +1240,10 @@ class Pion(Optimizer):
                 coeffs=ns_coeffs,
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
+                is_skew=True,
             )
             u_out.mul_(-eta)
-            w = w.add_(matrix_exp_truncated(u_out, degree, right_mult=w))
+            w = w.add_(matrix_exp_truncated(u_out, degree, right_mult=w, is_skew=True))
 
         return w
 

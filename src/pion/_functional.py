@@ -27,7 +27,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
-from ._triton_symm import can_use_symm_triton, symm_xxt, symm_xxt_add
+from ._triton_symm import can_use_symm_triton, skew_addmm, symm_xxt, symm_xxt_add
 
 DEFAULT_NS_COEFFS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 """Quintic Newton-Schulz coefficients matching Muon and ``pion_msign.py``."""
@@ -89,6 +89,7 @@ def matrix_exp_truncated(
     degree: int,
     left_mult: Optional[torch.Tensor] = None,
     right_mult: Optional[torch.Tensor] = None,
+    is_skew: bool = False,
 ) -> torch.Tensor:
     """Return the non-identity part of the truncated Taylor series of ``exp(A)``.
 
@@ -97,13 +98,24 @@ def matrix_exp_truncated(
     ``A``; when ``right_mult=W`` is provided, computes ``(exp(A) - I) @ W`` via
     repeated left-multiplication by ``A``.
 
-    For the common ``degree == 2`` case, fuses the second-order term into a
-    single ``torch.addmm(p1, ..., alpha=0.5)`` epilogue with zero extra clones.
+    For ``degree == 2``:
+        - When ``is_skew=True`` and symmetric Triton is eligible on ``A``, uses
+          the exact identity ``A^2 = -(A A^T)`` to form ``E_delta = A - 0.5 * symm_xxt(A)``
+          on the small side, reducing ``W @ (A + 0.5 A^2)`` to **one** rectangular GEMM.
+        - Otherwise fuses the second-order term into ``torch.addmm(p1, ..., alpha=0.5)``
+          with zero extra clones.
     """
     if degree < 1:
         raise ValueError(f"Taylor degree must be >= 1, got {degree}")
 
     if degree == 2:
+        if is_skew and can_use_symm_triton(A) and (left_mult is not None or right_mult is not None):
+            e_delta = symm_xxt(A)
+            e_delta.mul_(-0.5).add_(A)
+            if left_mult is not None:
+                return left_mult @ e_delta
+            assert right_mult is not None
+            return e_delta @ right_mult
         if left_mult is not None:
             p1 = left_mult @ A
             return torch.addmm(p1, p1, A, alpha=0.5)
@@ -170,6 +182,7 @@ def newton_schulz(
     eps: float = 1e-7,
     use_bf16: bool = True,
     use_symm_triton: bool = True,
+    is_skew: bool = False,
 ) -> torch.Tensor:
     """Pure PyTorch quintic Newton-Schulz iteration for matrix sign (polar factor).
 
@@ -181,8 +194,10 @@ def newton_schulz(
     Supports both fixed ``(a, b, c)`` triples (standard Muon) and per-step
     coefficient sequences such as :data:`POLAR_EXPRESS_COEFFS`. On CUDA
     ``bfloat16`` matrices of size ``>= 512``, uses symmetric Triton kernels for
-    both ``X @ X^T`` and ``b * G + c * (G @ G^T)``, nearly halving those GEMMs'
-    FLOPs while reusing pre-allocated scratch buffers across iterations.
+    ``X @ X^T`` and ``b * G + c * (G @ G^T)`` — and when ``is_skew=True`` on a
+    square skew-symmetric generator, also accelerates the 3rd GEMM
+    ``a * X + B @ X`` with :func:`skew_addmm` while enforcing bit-exact
+    skew-symmetry (``U + U^T == 0``) on every iteration.
     """
     if G.ndim != 2:
         raise ValueError(f"newton_schulz expects a 2D matrix, got shape {tuple(G.shape)}")
@@ -205,11 +220,18 @@ def newton_schulz(
         m = x.size(0)
         gram_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
         gu_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
+        use_skew_3rd = is_skew and (m == x.size(1))
+        x_next = torch.empty_like(x) if use_skew_3rd else None
         for step_idx in range(steps):
             a, b, c = _resolve_ns_step_coeffs(coeffs, step_idx)
             symm_xxt(x, out=gram_buf)
             symm_xxt_add(gram_buf, beta=b, alpha=c, out=gu_buf)
-            x = torch.addmm(x, gu_buf, x, beta=a)
+            if use_skew_3rd:
+                assert x_next is not None
+                skew_addmm(x, gu_buf, beta=a, out=x_next)
+                x, x_next = x_next, x
+            else:
+                x = torch.addmm(x, gu_buf, x, beta=a)
     else:
         for step_idx in range(steps):
             a, b, c = _resolve_ns_step_coeffs(coeffs, step_idx)
