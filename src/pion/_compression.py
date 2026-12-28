@@ -83,34 +83,39 @@ def find_period_by_block_variance(
     Mirrors ``Gefen/partitioning.py`` in pure PyTorch on the tensor's own device:
     for each candidate divisor ``p`` with at least ``min_num_blocks`` blocks,
     computes ``mean(|diff(log(values_sq + eps).view(-1, p).mean(dim=1))|)`` in
-    ``float64`` and selects the highest strict interior local maximum with ``p > 8``.
+    ``float32`` (avoiding 1/64th FP64 throughput on consumer GPUs) and batches
+    the host readback into a single sync after scoring all divisors.
     Returns ``1`` if no clear periodic block structure is present.
     """
-    values = tensor.detach().reshape(-1).to(dtype=torch.float64)
+    values = tensor.detach().reshape(-1).to(dtype=torch.float32)
     if not input_is_squared:
         values = values.square()
     n = values.numel()
     if n < 2 * min_num_blocks:
         return 1
 
-    if torch.any(values + eps <= 0.0):
+    if input_is_squared and bool(torch.any(values + eps <= 0.0).item()):
         return 1
 
     log_values = torch.log(values + eps)
     divs = divisors(n, max_divisor=max_period)
 
-    periods_and_scores: List[Tuple[int, float]] = []
+    candidate_periods: List[int] = []
+    score_tensors: List[torch.Tensor] = []
     for p in divs:
         if n // p < min_num_blocks:
             continue
         block_means = log_values.view(-1, p).mean(dim=1)
         if block_means.numel() < 2:
             continue
-        score = float(torch.abs(block_means[1:] - block_means[:-1]).mean().item())
-        periods_and_scores.append((p, score))
+        score_tensors.append(torch.abs(block_means[1:] - block_means[:-1]).mean())
+        candidate_periods.append(p)
 
-    if len(periods_and_scores) < 3:
+    if len(candidate_periods) < 3:
         return 1
+
+    scores = torch.stack(score_tensors).cpu().tolist()
+    periods_and_scores = list(zip(candidate_periods, scores))
 
     last_period = periods_and_scores[-1][0]
     candidates: List[Tuple[float, int]] = []
@@ -191,8 +196,7 @@ def build_codebook(
     Args:
         normalized_values: Tensor normalized into ``[-1, 1]``.
         num_levels: Number of codebook centroids (``256`` for 8-bit, ``16`` for 4-bit).
-        num_bins: Histogram resolution. Defaults to ``min(max(num_levels * 16, 256), 512)``
-            following Gefen's ``16 * K`` heuristic.
+        num_bins: Histogram resolution. Defaults to ``256`` so exact DP stays fast.
         force_endpoints: If ``True``, pins the first and last centroids to ``-1.0``
             and ``1.0`` so full block-absmax dynamic range is always representable.
     """
@@ -200,7 +204,7 @@ def build_codebook(
     if num_levels < 2:
         raise ValueError(f"num_levels must be >= 2, got {num_levels}")
     if num_bins is None:
-        num_bins = min(max(num_levels * 16, 256), 512)
+        num_bins = 256
 
     vals = normalized_values.detach().reshape(-1).to(dtype=torch.float32)
     if vals.numel() < num_levels or not torch.isfinite(vals).all():
