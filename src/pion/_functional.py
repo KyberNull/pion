@@ -15,18 +15,33 @@ Core idea:
     of ambient momentum requires it.
 
     All primitives in this module are stateless, pure PyTorch, and free of Megatron
-    or ``emerging_optimizers`` dependencies.
+    or ``emerging_optimizers`` dependencies. On CUDA ``bfloat16`` inputs,
+    :func:`newton_schulz` automatically accelerates symmetric ``X @ X^T`` and
+    ``beta * G + alpha * (G @ G^T)`` products via autotuned Triton kernels.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
+from ._triton_symm import can_use_symm_triton, symm_xxt, symm_xxt_add
+
 DEFAULT_NS_COEFFS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 """Quintic Newton-Schulz coefficients matching Muon and ``pion_msign.py``."""
+
+POLAR_EXPRESS_COEFFS: Tuple[Tuple[float, float, float], ...] = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+)
+"""Optimal 5-step Polar Express minimax quintic coefficients (Amsel et al., 2025)."""
+
+NSCoeffs = Union[Tuple[float, float, float], Sequence[Tuple[float, float, float]]]
 
 
 def skew_generators(
@@ -49,7 +64,7 @@ def skew_generators(
         - ``scale = 0.5`` matches ``megatron-lm/.../pion_msign.py`` (``msign``).
 
     Only computes the generator(s) required for ``side`` (``"in"``, ``"out"``,
-    or ``"both"``) to avoid unnecessary matrix multiplications.
+    or ``"both"``) and scales in-place to avoid an extra full-size allocation.
     """
     g_in: Optional[torch.Tensor] = None
     g_out: Optional[torch.Tensor] = None
@@ -58,13 +73,13 @@ def skew_generators(
         wt_g = w.t() @ g
         g_in = wt_g - wt_g.t()
         if scale != 1.0:
-            g_in = g_in * scale
+            g_in.mul_(scale)
 
     if side in ("both", "out"):
         g_wt = g @ w.t()
         g_out = g_wt - g_wt.t()
         if scale != 1.0:
-            g_out = g_out * scale
+            g_out.mul_(scale)
 
     return g_in, g_out
 
@@ -82,11 +97,20 @@ def matrix_exp_truncated(
     ``A``; when ``right_mult=W`` is provided, computes ``(exp(A) - I) @ W`` via
     repeated left-multiplication by ``A``.
 
-    This avoids materializing ``n x n`` or ``m x m`` matrix powers when ``W`` is
-    rectangular and keeps the leading spectral drift at ``O(||A||^{degree+1} / (degree+1)!)``.
+    For the common ``degree == 2`` case, fuses the second-order term into a
+    single ``torch.addmm(p1, ..., alpha=0.5)`` epilogue with zero extra clones.
     """
     if degree < 1:
         raise ValueError(f"Taylor degree must be >= 1, got {degree}")
+
+    if degree == 2:
+        if left_mult is not None:
+            p1 = left_mult @ A
+            return torch.addmm(p1, p1, A, alpha=0.5)
+        if right_mult is not None:
+            p1 = A @ right_mult
+            return torch.addmm(p1, A, p1, alpha=0.5)
+        return torch.addmm(A, A, A, alpha=0.5)
 
     if left_mult is not None:
         powers = left_mult @ A
@@ -126,12 +150,26 @@ def matrix_exp_truncated_identity(A: torch.Tensor, degree: int) -> torch.Tensor:
     return out
 
 
+def _resolve_ns_step_coeffs(coeffs: NSCoeffs, step_idx: int) -> Tuple[float, float, float]:
+    """Return ``(a, b, c)`` coefficients for iteration ``step_idx``."""
+    if len(coeffs) == 3 and isinstance(coeffs[0], (int, float)):
+        return float(coeffs[0]), float(coeffs[1]), float(coeffs[2])  # type: ignore[arg-type]
+    seq = coeffs  # type: ignore[assignment]
+    if len(seq) == 0:
+        raise ValueError("Per-step coeffs sequence must be non-empty.")
+    chosen = seq[min(step_idx, len(seq) - 1)]
+    if len(chosen) != 3:
+        raise ValueError(f"Each coefficient tuple must have length 3, got {len(chosen)}")
+    return float(chosen[0]), float(chosen[1]), float(chosen[2])
+
+
 def newton_schulz(
     G: torch.Tensor,
     steps: int = 5,
-    coeffs: Tuple[float, float, float] = DEFAULT_NS_COEFFS,
+    coeffs: NSCoeffs = DEFAULT_NS_COEFFS,
     eps: float = 1e-7,
     use_bf16: bool = True,
+    use_symm_triton: bool = True,
 ) -> torch.Tensor:
     """Pure PyTorch quintic Newton-Schulz iteration for matrix sign (polar factor).
 
@@ -140,18 +178,17 @@ def newton_schulz(
     preserved exactly in real arithmetic: if ``G^T = -G``, then ``output^T = -output``
     up to floating-point rounding.
 
-    Replaces ``emerging_optimizers.orthogonalized_optimizers.muon_utils.newton_schulz``
-    with zero external dependencies. Uses ``bfloat16`` internally only on CUDA when
-    ``use_bf16=True``; CPU stays in the input dtype for speed and numerical accuracy.
+    Supports both fixed ``(a, b, c)`` triples (standard Muon) and per-step
+    coefficient sequences such as :data:`POLAR_EXPRESS_COEFFS`. On CUDA
+    ``bfloat16`` matrices of size ``>= 512``, uses symmetric Triton kernels for
+    both ``X @ X^T`` and ``b * G + c * (G @ G^T)``, nearly halving those GEMMs'
+    FLOPs while reusing pre-allocated scratch buffers across iterations.
     """
     if G.ndim != 2:
         raise ValueError(f"newton_schulz expects a 2D matrix, got shape {tuple(G.shape)}")
     if steps < 1 or steps >= 100:
         raise ValueError(f"ns_steps must be in [1, 99], got {steps}")
-    if len(coeffs) != 3:
-        raise ValueError(f"coeffs must have length 3, got {len(coeffs)}")
 
-    a, b, c = coeffs
     orig_dtype = G.dtype
     work_dtype = torch.bfloat16 if (use_bf16 and G.device.type == "cuda") else orig_dtype
     x = G.to(dtype=work_dtype)
@@ -162,10 +199,23 @@ def newton_schulz(
 
     norm = x.norm().clamp(min=eps)
     x = x / norm
-    for _ in range(steps):
-        gram = x @ x.t()
-        gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
-        x = torch.addmm(x, gram_update, x, beta=a)
+
+    use_symm = use_symm_triton and can_use_symm_triton(x)
+    if use_symm:
+        m = x.size(0)
+        gram_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
+        gu_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
+        for step_idx in range(steps):
+            a, b, c = _resolve_ns_step_coeffs(coeffs, step_idx)
+            symm_xxt(x, out=gram_buf)
+            symm_xxt_add(gram_buf, beta=b, alpha=c, out=gu_buf)
+            x = torch.addmm(x, gu_buf, x, beta=a)
+    else:
+        for step_idx in range(steps):
+            a, b, c = _resolve_ns_step_coeffs(coeffs, step_idx)
+            gram = x @ x.t()
+            gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.addmm(x, gram_update, x, beta=a)
 
     if transposed:
         x = x.t().contiguous()

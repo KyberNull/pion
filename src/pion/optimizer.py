@@ -48,6 +48,8 @@ from ._compression import (
 )
 from ._functional import (
     DEFAULT_NS_COEFFS,
+    POLAR_EXPRESS_COEFFS,
+    NSCoeffs,
     adamw_step,
     matrix_exp_truncated,
     matrix_exp_truncated_identity,
@@ -619,7 +621,8 @@ class Pion(Optimizer):
         degree: int = 2,
         msign_lambda: float = 1.0,
         ns_steps: int = 5,
-        ns_coeffs: Tuple[float, float, float] = DEFAULT_NS_COEFFS,
+        ns_mode: str = "quintic",
+        ns_coeffs: Optional[NSCoeffs] = None,
         ns_eps: float = 1e-7,
         ns_use_bf16: bool = True,
         head_dim: Optional[int] = None,
@@ -646,6 +649,16 @@ class Pion(Optimizer):
             raise ValueError(
                 f"codebook_refresh_interval must be >= 0, got {codebook_refresh_interval}"
             )
+        if ns_mode not in ("quintic", "polar_express"):
+            raise ValueError(
+                f"Unsupported ns_mode: {ns_mode!r}. Expected 'quintic' or 'polar_express'."
+            )
+        if ns_coeffs is None:
+            resolved_ns_coeffs: NSCoeffs = (
+                POLAR_EXPRESS_COEFFS if ns_mode == "polar_express" else DEFAULT_NS_COEFFS
+            )
+        else:
+            resolved_ns_coeffs = ns_coeffs
 
         resolved_momentum = _resolve_momentum(momentum)
         resolved_side = _resolve_side(update_side)
@@ -664,7 +677,7 @@ class Pion(Optimizer):
             "degree": degree,
             "msign_lambda": msign_lambda,
             "ns_steps": ns_steps,
-            "ns_coeffs": ns_coeffs,
+            "ns_coeffs": resolved_ns_coeffs,
             "ns_eps": ns_eps,
             "ns_use_bf16": ns_use_bf16,
             "head_dim": head_dim,
@@ -690,7 +703,7 @@ class Pion(Optimizer):
             degree=degree,
             msign_lambda=msign_lambda,
             ns_steps=ns_steps,
-            ns_coeffs=ns_coeffs,
+            ns_coeffs=resolved_ns_coeffs,
             ns_eps=ns_eps,
             ns_use_bf16=ns_use_bf16,
             head_dim=head_dim,
@@ -1179,7 +1192,8 @@ class Pion(Optimizer):
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
             )
-            w = w + matrix_exp_truncated(-eta * u_in, degree, left_mult=w)
+            u_in.mul_(-eta)
+            w = w.add_(matrix_exp_truncated(u_in, degree, left_mult=w))
 
         if side in ("both", "out"):
             _, skew_out = skew_generators(w, g_ema, side="out", scale=0.5)
@@ -1191,7 +1205,8 @@ class Pion(Optimizer):
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
             )
-            w = w + matrix_exp_truncated(-eta * u_out, degree, right_mult=w)
+            u_out.mul_(-eta)
+            w = w.add_(matrix_exp_truncated(u_out, degree, right_mult=w))
 
         return w
 
@@ -1277,7 +1292,8 @@ class Pion(Optimizer):
         else:
             w_new = self._update_block(w_work, g_work, group, state, "main", side)
 
-        p.data.copy_(w_new if w_new.dtype == p.data.dtype else w_new.to(dtype=p.data.dtype))
+        if w_new.data_ptr() != p.data.data_ptr():
+            p.data.copy_(w_new if w_new.dtype == p.data.dtype else w_new.to(dtype=p.data.dtype))
 
     def _step_adamw_param(
         self,
@@ -1345,7 +1361,8 @@ class PionOrthoExp(Pion):
         *,
         msign_lambda: float = 1.0,
         ns_steps: int = 5,
-        ns_coeffs: Tuple[float, float, float] = DEFAULT_NS_COEFFS,
+        ns_mode: str = "quintic",
+        ns_coeffs: Optional[NSCoeffs] = None,
         ns_eps: float = 1e-7,
         ns_use_bf16: bool = True,
         degree: int = 2,
@@ -1370,6 +1387,7 @@ class PionOrthoExp(Pion):
             degree=degree,
             msign_lambda=msign_lambda,
             ns_steps=ns_steps,
+            ns_mode=ns_mode,
             ns_coeffs=ns_coeffs,
             ns_eps=ns_eps,
             ns_use_bf16=ns_use_bf16,
