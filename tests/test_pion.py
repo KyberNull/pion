@@ -415,3 +415,49 @@ def test_invalid_config_raises() -> None:
         Pion([p], compress_bits=3)
     with pytest.raises(ValueError):
         Pion([p], codebook_refresh_interval=-1)
+
+
+@pytest.mark.parametrize("momentum", ["lie_lie", "transported_ambient_ambient", "msign"])
+@pytest.mark.parametrize("compress_state", [False, True])
+def test_torch_compile_optimizer_step_parity(momentum: str, compress_state: bool) -> None:
+    torch.manual_seed(16)
+    m_eager = nn.Sequential(nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 8))
+    m_comp = copy.deepcopy(m_eager)
+
+    kwargs = dict(
+        lr=1e-2,
+        momentum=momentum,
+        update_side="alternate",
+        compress_state=compress_state,
+        compress_bits=4 if compress_state else 8,
+        stochastic_rounding=False,
+        ns_use_bf16=False,
+    )
+    opt_eager = Pion(m_eager.parameters(), **kwargs)
+    opt_comp = Pion(m_comp.parameters(), **kwargs)
+
+    # One warmup step to initialize lazy optimizer state (period/codebook/buffers)
+    x0 = torch.randn(4, 16)
+    m_eager(x0).pow(2).mean().backward()
+    m_comp(x0).pow(2).mean().backward()
+    opt_eager.step()
+    opt_comp.step()
+    opt_eager.zero_grad(set_to_none=True)
+    opt_comp.zero_grad(set_to_none=True)
+
+    compiled_step = torch.compile(opt_comp.step, backend="aot_eager")
+    for _ in range(4):
+        x = torch.randn(4, 16)
+        m_eager(x).pow(2).mean().backward()
+        m_comp(x).pow(2).mean().backward()
+        opt_eager.step()
+        compiled_step()
+        opt_eager.zero_grad(set_to_none=True)
+        opt_comp.zero_grad(set_to_none=True)
+
+    for p_e, p_c in zip(m_eager.parameters(), m_comp.parameters()):
+        assert torch.allclose(p_e, p_c, atol=1e-6, rtol=1e-6)
+        step_t = opt_comp.state[p_c]["step"]
+        assert isinstance(step_t, torch.Tensor)
+        assert step_t.ndim == 0 and step_t.dtype == torch.int64
+        assert int(step_t.item()) == 5

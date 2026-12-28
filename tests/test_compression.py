@@ -349,3 +349,28 @@ def test_load_state_dict_preserves_bf16_param_state_dtypes_without_warning(bits:
     assert st["main_exp_avg_g_q"].dtype == torch.uint8
     assert st["main_exp_avg_g_scale"].dtype == torch.float32
     assert st["main_exp_avg_g_codebook"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("bits,sr", [(8, False), (4, False), (4, True)])
+def test_torch_compile_quantize_dequantize_fullgraph(bits: int, sr: bool) -> None:
+    torch.manual_seed(15)
+    x = torch.randn(32, 32)
+    period = resolve_scale_period(x.numel(), 1, fallback_block_size=64)
+    norm, _ = normalize_by_block(x, period)
+    cb = build_codebook(norm, num_levels=1 << bits)
+
+    q_fn = torch.compile(quantize_tensor, fullgraph=True, backend="aot_eager")
+    dq_fn = torch.compile(dequantize_tensor, fullgraph=True, backend="aot_eager")
+
+    packed_c, scales_c = q_fn(x, period, cb, bits=bits, stochastic_rounding=sr)
+    recon_c = dq_fn(packed_c, scales_c, cb, x.shape, torch.float32, bits=bits)
+    assert packed_c.dtype == torch.uint8
+    assert scales_c.dtype == torch.float32
+    assert torch.isfinite(recon_c).all()
+
+    if not sr:
+        packed_e, scales_e = quantize_tensor(x, period, cb, bits=bits, stochastic_rounding=False)
+        recon_e = dequantize_tensor(packed_e, scales_e, cb, x.shape, torch.float32, bits=bits)
+        assert torch.equal(packed_c, packed_e)
+        assert torch.allclose(scales_c, scales_e)
+        assert torch.allclose(recon_c, recon_e)
