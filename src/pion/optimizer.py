@@ -230,6 +230,7 @@ def _normalize_param_groups(
     ns_coeffs: Tuple[float, float, float],
     ns_eps: float,
     ns_use_bf16: bool,
+    use_fp8: bool,
     head_dim: Optional[int],
     compress_state: bool,
     compress_bits: int,
@@ -261,6 +262,7 @@ def _normalize_param_groups(
             "ns_coeffs": ns_coeffs,
             "ns_eps": ns_eps,
             "ns_use_bf16": ns_use_bf16,
+            "use_fp8": use_fp8,
             "head_dim": head_dim,
             "compress_state": compress_state,
             "compress_bits": compress_bits,
@@ -572,6 +574,11 @@ class Pion(Optimizer):
         ns_coeffs: Triple ``(a, b, c)`` for quintic Newton-Schulz.
         ns_eps: Normalization epsilon inside Newton-Schulz. Default: ``1e-7``.
         ns_use_bf16: Use ``bfloat16`` inside Newton-Schulz on CUDA (CPU stays in input dtype).
+        use_fp8: Opt-in hardware-agnostic FP8 Tensor Core acceleration via
+            ``torch._scaled_mm`` for skew-generator projection, Newton-Schulz, and
+            degree-2 skew matrix exponentials (requires CUDA compute capability
+            ``>= (8, 9)`` and matrix dims ``>= 256`` divisible by 16).
+            Default: ``False``.
         head_dim: Optional attention head dimension enabling per-head updates on parameters
             tagged by :func:`tag_parameters_for_pion`.
         compress_state: Enable Gefen-inspired compression for 2D Pion state buffers.
@@ -625,6 +632,7 @@ class Pion(Optimizer):
         ns_coeffs: Optional[NSCoeffs] = None,
         ns_eps: float = 1e-7,
         ns_use_bf16: bool = True,
+        use_fp8: bool = False,
         head_dim: Optional[int] = None,
         compress_state: bool = False,
         compress_bits: int = 8,
@@ -680,6 +688,7 @@ class Pion(Optimizer):
             "ns_coeffs": resolved_ns_coeffs,
             "ns_eps": ns_eps,
             "ns_use_bf16": ns_use_bf16,
+            "use_fp8": use_fp8,
             "head_dim": head_dim,
             "compress_state": compress_state,
             "compress_bits": compress_bits,
@@ -706,6 +715,7 @@ class Pion(Optimizer):
             ns_coeffs=resolved_ns_coeffs,
             ns_eps=ns_eps,
             ns_use_bf16=ns_use_bf16,
+            use_fp8=use_fp8,
             head_dim=head_dim,
             compress_state=compress_state,
             compress_bits=compress_bits,
@@ -864,9 +874,10 @@ class Pion(Optimizer):
         scaling = group["scaling"]
         lr = float(group["lr"])
         rms = float(group["rms"])
+        use_fp8 = bool(group.get("use_fp8", False))
         work_dtype = w.dtype
 
-        g_in, g_out = skew_generators(w, g, side="both", scale=1.0)
+        g_in, g_out = skew_generators(w, g, side="both", scale=1.0, use_fp8=use_fp8)
         assert g_in is not None and g_out is not None
 
         k_mi = f"{prefix}_lie_m_in"
@@ -1012,10 +1023,14 @@ class Pion(Optimizer):
 
         if side in ("both", "in"):
             assert scaled_in is not None
-            w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w, is_skew=True)
+            w = w + matrix_exp_truncated(
+                scaled_in, degree, left_mult=w, is_skew=True, use_fp8=use_fp8
+            )
         if side in ("both", "out"):
             assert scaled_out is not None
-            w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w, is_skew=True)
+            w = w + matrix_exp_truncated(
+                scaled_out, degree, right_mult=w, is_skew=True, use_fp8=use_fp8
+            )
         return w
 
     def _update_transported_ambient(
@@ -1036,6 +1051,7 @@ class Pion(Optimizer):
         scaling = group["scaling"]
         lr = float(group["lr"])
         rms = float(group["rms"])
+        use_fp8 = bool(group.get("use_fp8", False))
         work_dtype = w.dtype
 
         k_m = f"{prefix}_amb_m"
@@ -1057,7 +1073,7 @@ class Pion(Optimizer):
             )
             tilde_g = (m.float() / (v.sqrt() + eps)).to(dtype=work_dtype)
 
-        g_in, g_out = skew_generators(w, tilde_g, side=side, scale=1.0)
+        g_in, g_out = skew_generators(w, tilde_g, side=side, scale=1.0, use_fp8=use_fp8)
         A_in = (-g_in) if g_in is not None else None
         A_out = (-g_out) if g_out is not None else None
 
@@ -1115,12 +1131,20 @@ class Pion(Optimizer):
                 m_new = (E_out if m.dtype == torch.float32 else E_out_w) @ m
             else:
                 assert scaled_in is not None and scaled_out is not None
-                w = w + matrix_exp_truncated(scaled_in, degree, left_mult=w)
-                w = w + matrix_exp_truncated(scaled_out, degree, right_mult=w)
+                w = w + matrix_exp_truncated(
+                    scaled_in, degree, left_mult=w, is_skew=True, use_fp8=use_fp8
+                )
+                w = w + matrix_exp_truncated(
+                    scaled_out, degree, right_mult=w, is_skew=True, use_fp8=use_fp8
+                )
                 m_in_s = scaled_in.to(dtype=m.dtype)
                 m_out_s = scaled_out.to(dtype=m.dtype)
-                m_new = m + matrix_exp_truncated(m_in_s, degree, left_mult=m)
-                m_new = m_new + matrix_exp_truncated(m_out_s, degree, right_mult=m_new)
+                m_new = m + matrix_exp_truncated(
+                    m_in_s, degree, left_mult=m, is_skew=True, use_fp8=use_fp8
+                )
+                m_new = m_new + matrix_exp_truncated(
+                    m_out_s, degree, right_mult=m_new, is_skew=True, use_fp8=use_fp8
+                )
 
         if compress:
             _store_buffer(
@@ -1160,6 +1184,7 @@ class Pion(Optimizer):
         ns_coeffs = group["ns_coeffs"]
         ns_eps = float(group["ns_eps"])
         ns_use_bf16 = bool(group["ns_use_bf16"])
+        use_fp8 = bool(group.get("use_fp8", False))
         work_dtype = w.dtype
 
         k_m = f"{prefix}_exp_avg_g"
@@ -1218,7 +1243,7 @@ class Pion(Optimizer):
             g_ema = g_ema.to(dtype=work_dtype)
 
         if side in ("both", "in"):
-            skew_in, _ = skew_generators(w, g_ema, side="in", scale=0.5)
+            skew_in, _ = skew_generators(w, g_ema, side="in", scale=0.5, use_fp8=use_fp8)
             assert skew_in is not None
             u_in = newton_schulz(
                 skew_in,
@@ -1227,12 +1252,15 @@ class Pion(Optimizer):
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
                 is_skew=True,
+                use_fp8=use_fp8,
             )
             u_in.mul_(-eta)
-            w = w.add_(matrix_exp_truncated(u_in, degree, left_mult=w, is_skew=True))
+            w = w.add_(
+                matrix_exp_truncated(u_in, degree, left_mult=w, is_skew=True, use_fp8=use_fp8)
+            )
 
         if side in ("both", "out"):
-            _, skew_out = skew_generators(w, g_ema, side="out", scale=0.5)
+            _, skew_out = skew_generators(w, g_ema, side="out", scale=0.5, use_fp8=use_fp8)
             assert skew_out is not None
             u_out = newton_schulz(
                 skew_out,
@@ -1241,9 +1269,12 @@ class Pion(Optimizer):
                 eps=ns_eps,
                 use_bf16=ns_use_bf16,
                 is_skew=True,
+                use_fp8=use_fp8,
             )
             u_out.mul_(-eta)
-            w = w.add_(matrix_exp_truncated(u_out, degree, right_mult=w, is_skew=True))
+            w = w.add_(
+                matrix_exp_truncated(u_out, degree, right_mult=w, is_skew=True, use_fp8=use_fp8)
+            )
 
         return w
 
@@ -1402,6 +1433,7 @@ class PionOrthoExp(Pion):
         ns_coeffs: Optional[NSCoeffs] = None,
         ns_eps: float = 1e-7,
         ns_use_bf16: bool = True,
+        use_fp8: bool = False,
         degree: int = 2,
         head_dim: Optional[int] = None,
         compress_state: bool = False,
@@ -1428,6 +1460,7 @@ class PionOrthoExp(Pion):
             ns_coeffs=ns_coeffs,
             ns_eps=ns_eps,
             ns_use_bf16=ns_use_bf16,
+            use_fp8=use_fp8,
             head_dim=head_dim,
             compress_state=compress_state,
             compress_bits=compress_bits,

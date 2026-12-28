@@ -27,6 +27,15 @@ from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
+from ._fp8 import (
+    can_use_fp8,
+    fp8_newton_schulz_step,
+    fp8_scaled_mm,
+    fp8_skew_generators,
+    fp8_xxt,
+    to_fp8_e4m3,
+    transpose_to_fp8_e4m3,
+)
 from ._triton_symm import can_use_symm_triton, skew_addmm, symm_xxt, symm_xxt_add
 
 DEFAULT_NS_COEFFS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -49,6 +58,7 @@ def skew_generators(
     g: torch.Tensor,
     side: str = "both",
     scale: float = 1.0,
+    use_fp8: bool = False,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Project Euclidean gradient ``g`` into skew-symmetric Lie generators.
 
@@ -65,7 +75,12 @@ def skew_generators(
 
     Only computes the generator(s) required for ``side`` (``"in"``, ``"out"``,
     or ``"both"``) and scales in-place to avoid an extra full-size allocation.
+    When ``use_fp8=True`` and FP8 Tensor Cores are supported on ``w`` and ``g``,
+    evaluates the underlying GEMMs via ``torch._scaled_mm``.
     """
+    if use_fp8 and can_use_fp8(w) and can_use_fp8(g):
+        return fp8_skew_generators(w, g, side=side, scale=scale)
+
     g_in: Optional[torch.Tensor] = None
     g_out: Optional[torch.Tensor] = None
 
@@ -90,6 +105,7 @@ def matrix_exp_truncated(
     left_mult: Optional[torch.Tensor] = None,
     right_mult: Optional[torch.Tensor] = None,
     is_skew: bool = False,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
     """Return the non-identity part of the truncated Taylor series of ``exp(A)``.
 
@@ -99,8 +115,9 @@ def matrix_exp_truncated(
     repeated left-multiplication by ``A``.
 
     For ``degree == 2``:
-        - When ``is_skew=True`` and symmetric Triton is eligible on ``A``, uses
-          the exact identity ``A^2 = -(A A^T)`` to form ``E_delta = A - 0.5 * symm_xxt(A)``
+        - When ``is_skew=True`` and either ``use_fp8=True`` (eligible for FP8
+          ``torch._scaled_mm``) or symmetric Triton is eligible on ``A``, uses
+          the exact identity ``A^2 = -(A A^T)`` to form ``E_delta = A - 0.5 * (A A^T)``
           on the small side, reducing ``W @ (A + 0.5 A^2)`` to **one** rectangular GEMM.
         - Otherwise fuses the second-order term into ``torch.addmm(p1, ..., alpha=0.5)``
           with zero extra clones.
@@ -109,13 +126,30 @@ def matrix_exp_truncated(
         raise ValueError(f"Taylor degree must be >= 1, got {degree}")
 
     if degree == 2:
-        if is_skew and can_use_symm_triton(A) and (left_mult is not None or right_mult is not None):
-            e_delta = symm_xxt(A)
-            e_delta.mul_(-0.5).add_(A)
-            if left_mult is not None:
-                return left_mult @ e_delta
-            assert right_mult is not None
-            return e_delta @ right_mult
+        if is_skew and (left_mult is not None or right_mult is not None):
+            if use_fp8 and can_use_fp8(A):
+                a_f8, sa = to_fp8_e4m3(A)
+                e_delta = fp8_xxt(a_f8, sa, out_dtype=A.dtype)
+                e_delta.mul_(-0.5).add_(A)
+                if left_mult is not None:
+                    if can_use_fp8(left_mult):
+                        w_f8, sw = to_fp8_e4m3(left_mult)
+                        et_f8, se = transpose_to_fp8_e4m3(e_delta)
+                        return fp8_scaled_mm(w_f8, et_f8.t(), sw, se, out_dtype=left_mult.dtype)
+                    return left_mult @ e_delta
+                assert right_mult is not None
+                if can_use_fp8(right_mult):
+                    e_f8, se = to_fp8_e4m3(e_delta)
+                    wt_f8, sw = transpose_to_fp8_e4m3(right_mult)
+                    return fp8_scaled_mm(e_f8, wt_f8.t(), se, sw, out_dtype=right_mult.dtype)
+                return e_delta @ right_mult
+            if can_use_symm_triton(A):
+                e_delta = symm_xxt(A)
+                e_delta.mul_(-0.5).add_(A)
+                if left_mult is not None:
+                    return left_mult @ e_delta
+                assert right_mult is not None
+                return e_delta @ right_mult
         if left_mult is not None:
             p1 = left_mult @ A
             return torch.addmm(p1, p1, A, alpha=0.5)
@@ -183,6 +217,7 @@ def newton_schulz(
     use_bf16: bool = True,
     use_symm_triton: bool = True,
     is_skew: bool = False,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
     """Pure PyTorch quintic Newton-Schulz iteration for matrix sign (polar factor).
 
@@ -192,7 +227,9 @@ def newton_schulz(
     up to floating-point rounding.
 
     Supports both fixed ``(a, b, c)`` triples (standard Muon) and per-step
-    coefficient sequences such as :data:`POLAR_EXPRESS_COEFFS`. On CUDA
+    coefficient sequences such as :data:`POLAR_EXPRESS_COEFFS`. When ``use_fp8=True``
+    and FP8 Tensor Cores are supported on ``G``, runs each step via
+    :func:`fp8_newton_schulz_step` (``torch._scaled_mm``). Otherwise, on CUDA
     ``bfloat16`` matrices of size ``>= 512``, uses symmetric Triton kernels for
     ``X @ X^T`` and ``b * G + c * (G @ G^T)`` — and when ``is_skew=True`` on a
     square skew-symmetric generator, also accelerates the 3rd GEMM
@@ -215,8 +252,11 @@ def newton_schulz(
     norm = x.norm().clamp(min=eps)
     x = x / norm
 
-    use_symm = use_symm_triton and can_use_symm_triton(x)
-    if use_symm:
+    if use_fp8 and can_use_fp8(x):
+        for step_idx in range(steps):
+            a, b, c = _resolve_ns_step_coeffs(coeffs, step_idx)
+            x = fp8_newton_schulz_step(x, a, b, c, is_skew=is_skew)
+    elif use_symm_triton and can_use_symm_triton(x):
         m = x.size(0)
         gram_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
         gu_buf = torch.empty((m, m), device=x.device, dtype=x.dtype)
