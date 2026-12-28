@@ -485,3 +485,34 @@ def test_triton_symm_xxt_and_add_parity(m: int) -> None:
     gu_tri = symm_xxt_add(gram_ref, beta=b, alpha=c)
     assert torch.allclose(gu_tri, gu_ref, atol=1e-3, rtol=1e-2)
     assert torch.allclose(gu_tri, gu_tri.t(), atol=0.0, rtol=0.0)
+
+    from pion._triton_symm import skew_addmm
+
+    a = 3.4445
+    out_ref = torch.addmm(x, gu_tri, x, beta=a)
+    out_tri = skew_addmm(x, gu_tri, beta=a)
+    assert torch.allclose(out_tri, out_ref, atol=1e-3, rtol=1e-2)
+    assert torch.allclose(out_tri + out_tri.t(), torch.zeros_like(out_tri), atol=0.0, rtol=0.0)
+
+
+def test_matrix_exp_truncated_skew_shortcut_gpu_parity() -> None:
+    from pion._functional import matrix_exp_truncated
+    from pion._triton_symm import can_use_symm_triton
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    torch.manual_seed(23)
+    w = torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+    a = 0.01 * (a - a.t())
+    if not can_use_symm_triton(a):
+        pytest.skip("Symmetric Triton unavailable")
+
+    ref_l = matrix_exp_truncated(a, degree=2, left_mult=w, is_skew=False)
+    got_l = matrix_exp_truncated(a, degree=2, left_mult=w, is_skew=True)
+    assert torch.allclose(got_l, ref_l, atol=5e-3, rtol=2e-2)
+
+    ref_r = matrix_exp_truncated(a, degree=2, right_mult=w.t(), is_skew=False)
+    got_r = matrix_exp_truncated(a, degree=2, right_mult=w.t(), is_skew=True)
+    assert torch.allclose(got_r, ref_r, atol=5e-3, rtol=2e-2)
