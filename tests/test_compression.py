@@ -459,3 +459,29 @@ def test_triton_fused_ema_quantize_parity(bits: int) -> None:
 
     assert torch.allclose(sc_tri, sc_ref2, atol=1e-5, rtol=1e-5)
     assert torch.allclose(out_tri, out_ref2, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("m", [512, 1024])
+def test_triton_symm_xxt_and_add_parity(m: int) -> None:
+    from pion._triton_symm import can_use_symm_triton, symm_xxt, symm_xxt_add
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    torch.manual_seed(22)
+    x = torch.randn(m, m, device="cuda", dtype=torch.bfloat16)
+    x = 0.5 * (x - x.t())
+    x = x / x.norm()
+    if not can_use_symm_triton(x):
+        pytest.skip("Symmetric Triton unavailable")
+
+    gram_ref = x @ x.t()
+    gram_tri = symm_xxt(x)
+    assert torch.allclose(gram_tri, gram_ref, atol=1e-3, rtol=1e-2)
+    assert torch.allclose(gram_tri, gram_tri.t(), atol=0.0, rtol=0.0)
+
+    b, c = -4.7750, 2.0315
+    gu_ref = torch.addmm(gram_ref, gram_ref, gram_ref, beta=b, alpha=c)
+    gu_tri = symm_xxt_add(gram_ref, beta=b, alpha=c)
+    assert torch.allclose(gu_tri, gu_ref, atol=1e-3, rtol=1e-2)
+    assert torch.allclose(gu_tri, gu_tri.t(), atol=0.0, rtol=0.0)

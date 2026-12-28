@@ -492,3 +492,40 @@ def test_update_side_min_matches_smaller_dimension() -> None:
 
     assert torch.allclose(p_tall_min.data, p_tall_in.data, atol=1e-6, rtol=1e-6)
     assert torch.allclose(p_wide_min.data, p_wide_out.data, atol=1e-6, rtol=1e-6)
+
+
+def test_matrix_exp_truncated_degree2_fused_parity() -> None:
+    torch.manual_seed(18)
+    w = torch.randn(24, 16)
+    a_in = torch.randn(16, 16)
+    a_in = 0.05 * (a_in - a_in.t())
+    a_out = torch.randn(24, 24)
+    a_out = 0.05 * (a_out - a_out.t())
+
+    ref_in = w @ (a_in + 0.5 * (a_in @ a_in))
+    got_in = matrix_exp_truncated(a_in, degree=2, left_mult=w)
+    assert torch.allclose(got_in, ref_in, atol=1e-6, rtol=1e-6)
+
+    ref_out = (a_out + 0.5 * (a_out @ a_out)) @ w
+    got_out = matrix_exp_truncated(a_out, degree=2, right_mult=w)
+    assert torch.allclose(got_out, ref_out, atol=1e-6, rtol=1e-6)
+
+
+def test_polar_express_preserves_spectrum_and_skew() -> None:
+    torch.manual_seed(19)
+    w0 = torch.randn(20, 16)
+    s0 = torch.linalg.svdvals(w0)
+    g = torch.randn(20, 16)
+
+    p = nn.Parameter(w0.clone())
+    opt = PionOrthoExp([p], lr=1e-2, ns_mode="polar_express", ns_steps=3, ns_use_bf16=False)
+    for _ in range(3):
+        p.grad = g.clone()
+        opt.step()
+
+    s1 = torch.linalg.svdvals(p.data)
+    rel_err = float((s1 - s0).norm().item() / s0.norm().item())
+    assert rel_err < 1e-3
+
+    with pytest.raises(ValueError):
+        PionOrthoExp([p], ns_mode="invalid")
