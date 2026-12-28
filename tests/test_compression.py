@@ -374,3 +374,88 @@ def test_torch_compile_quantize_dequantize_fullgraph(bits: int, sr: bool) -> Non
         assert torch.equal(packed_c, packed_e)
         assert torch.allclose(scales_c, scales_e)
         assert torch.allclose(recon_c, recon_e)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_triton_quantize_dequantize_parity(bits: int) -> None:
+    from pion._triton_compression import (
+        TRITON_AVAILABLE,
+        fused_dequantize_triton,
+        fused_quantize_triton,
+    )
+
+    if not (torch.cuda.is_available() and TRITON_AVAILABLE):
+        pytest.skip("CUDA + Triton required")
+
+    torch.manual_seed(20)
+    x = torch.randn(64, 64, device="cuda", dtype=torch.float32)
+    period = 64
+    norm, _ = normalize_by_block(x, period)
+    cb = build_codebook(norm, num_levels=1 << bits)
+
+    idx_ref, sc_ref = quantize_tensor(x, period, cb, bits=bits, stochastic_rounding=False)
+    idx_tri, sc_tri = fused_quantize_triton(x, period, cb, bits=bits, stochastic_rounding=False)
+    assert torch.allclose(sc_tri, sc_ref, atol=1e-6, rtol=1e-6)
+    assert torch.equal(idx_tri, idx_ref)
+
+    dq_ref = dequantize_tensor(idx_ref, sc_ref, cb, x.shape, torch.float32, bits=bits)
+    dq_tri = fused_dequantize_triton(idx_tri, sc_tri, cb, x.shape, torch.float32, bits=bits)
+    assert torch.allclose(dq_tri, dq_ref, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_triton_fused_ema_quantize_parity(bits: int) -> None:
+    from pion._triton_compression import TRITON_AVAILABLE, fused_ema_quantize_triton
+
+    if not (torch.cuda.is_available() and TRITON_AVAILABLE):
+        pytest.skip("CUDA + Triton required")
+
+    torch.manual_seed(21)
+    g1 = torch.randn(64, 64, device="cuda", dtype=torch.float32)
+    g2 = torch.randn(64, 64, device="cuda", dtype=torch.float32)
+    period = 64
+    beta1 = 0.9
+    norm, _ = normalize_by_block(g1, period)
+    cb = build_codebook(norm, num_levels=1 << bits)
+
+    # Pure-PyTorch reference (2 steps)
+    m_ref = (1.0 - beta1) * g1
+    idx_ref, sc_ref = quantize_tensor(m_ref, period, cb, bits=bits, stochastic_rounding=False)
+    m_prev = dequantize_tensor(idx_ref, sc_ref, cb, g1.shape, torch.float32, bits=bits)
+    m_ref2 = beta1 * m_prev + (1.0 - beta1) * g2
+    idx_ref2, sc_ref2 = quantize_tensor(m_ref2, period, cb, bits=bits, stochastic_rounding=False)
+    out_ref2 = dequantize_tensor(idx_ref2, sc_ref2, cb, g1.shape, torch.float32, bits=bits)
+
+    # Triton fused path (2 steps)
+    packed_len = (g1.numel() + 1) // 2 if bits == 4 else g1.numel()
+    idx_tri = torch.empty(packed_len, device="cuda", dtype=torch.uint8)
+    sc_tri = torch.empty(g1.numel() // period, device="cuda", dtype=torch.float32)
+    out_tri = torch.empty_like(g1)
+
+    fused_ema_quantize_triton(
+        idx_tri,
+        sc_tri,
+        cb,
+        g1,
+        beta1,
+        out_tri,
+        period=period,
+        bits=bits,
+        is_init=True,
+        stochastic_rounding=False,
+    )
+    fused_ema_quantize_triton(
+        idx_tri,
+        sc_tri,
+        cb,
+        g2,
+        beta1,
+        out_tri,
+        period=period,
+        bits=bits,
+        is_init=False,
+        stochastic_rounding=False,
+    )
+
+    assert torch.allclose(sc_tri, sc_ref2, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_tri, out_ref2, atol=1e-5, rtol=1e-5)

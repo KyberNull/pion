@@ -461,3 +461,34 @@ def test_torch_compile_optimizer_step_parity(momentum: str, compress_state: bool
         assert isinstance(step_t, torch.Tensor)
         assert step_t.ndim == 0 and step_t.dtype == torch.int64
         assert int(step_t.item()) == 5
+
+
+def test_update_side_min_matches_smaller_dimension() -> None:
+    torch.manual_seed(17)
+    tall_w0 = torch.randn(32, 16)
+    tall_g = torch.randn(32, 16)
+    wide_w0 = torch.randn(16, 32)
+    wide_g = torch.randn(16, 32)
+
+    p_tall_min = nn.Parameter(tall_w0.clone())
+    p_tall_in = nn.Parameter(tall_w0.clone())
+    p_wide_min = nn.Parameter(wide_w0.clone())
+    p_wide_out = nn.Parameter(wide_w0.clone())
+
+    opt_min = Pion(
+        [p_tall_min, p_wide_min], lr=1e-2, momentum="msign", update_side="min", ns_use_bf16=False
+    )
+    opt_in = Pion([p_tall_in], lr=1e-2, momentum="msign", update_side="in", ns_use_bf16=False)
+    opt_out = Pion([p_wide_out], lr=1e-2, momentum="msign", update_side="out", ns_use_bf16=False)
+
+    p_tall_min.grad = tall_g.clone()
+    p_tall_in.grad = tall_g.clone()
+    p_wide_min.grad = wide_g.clone()
+    p_wide_out.grad = wide_g.clone()
+
+    opt_min.step()
+    opt_in.step()
+    opt_out.step()
+
+    assert torch.allclose(p_tall_min.data, p_tall_in.data, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(p_wide_min.data, p_wide_out.data, atol=1e-6, rtol=1e-6)
