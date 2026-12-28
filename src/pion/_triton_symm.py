@@ -167,6 +167,80 @@ if TRITON_AVAILABLE:
                 mask=mask_n[:, None] & mask_m[None, :],
             )
 
+    @triton.autotune(configs=_symm_autotune_configs(), key=["M", "K"])
+    @triton.jit
+    def _skew_addmm_kernel(
+        b_ptr,
+        x_ptr,
+        c_ptr,
+        M,
+        K,
+        stride_bm,
+        stride_bk,
+        stride_xm,
+        stride_xk,
+        stride_cm,
+        stride_cn,
+        beta,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Compute skew-symmetric ``C = beta * X + B @ X`` using upper-triangular tiles.
+
+        Valid when ``B`` is symmetric and ``X`` is skew-symmetric and commutes with
+        ``B`` (guaranteed for ``B = b(XX^T) + c(XX^T)^2`` in Newton-Schulz).
+        Diagonal tiles are anti-symmetrized in registers for bit-exact skew-symmetry.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        if pid_m > pid_n:
+            return
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < M
+        mask_n = offs_n < M
+
+        acc = tl.zeros((BLOCK_M, BLOCK_M), dtype=tl.float32)
+        for k_start in range(0, K, BLOCK_K):
+            k_offs = k_start + offs_k
+            mask_k = k_offs < K
+            a = tl.load(
+                b_ptr + offs_m[:, None] * stride_bm + k_offs[None, :] * stride_bk,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                x_ptr + k_offs[:, None] * stride_xm + offs_n[None, :] * stride_xk,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc)
+
+        x_tile = tl.load(
+            x_ptr + offs_m[:, None] * stride_xm + offs_n[None, :] * stride_xk,
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        val = beta * x_tile + acc
+        if pid_m == pid_n:
+            val = 0.5 * (val - tl.trans(val))
+        res = val.to(c_ptr.dtype.element_ty)
+
+        tl.store(
+            c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+            res,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+        if pid_m != pid_n:
+            tl.store(
+                c_ptr + offs_n[:, None] * stride_cm + offs_m[None, :] * stride_cn,
+                tl.trans(-res),
+                mask=mask_n[:, None] & mask_m[None, :],
+            )
+
 
 def symm_xxt(x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Compute symmetric ``X @ X^T`` via Triton (or fallback to ``torch.mm``)."""
@@ -219,5 +293,38 @@ def symm_xxt_add(
         out.stride(1),
         float(beta),
         float(alpha),
+    )
+    return out
+
+
+def skew_addmm(
+    x: torch.Tensor,
+    b_mat: torch.Tensor,
+    beta: float,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute skew-symmetric ``beta * X + B @ X`` via Triton (or ``torch.addmm``)."""
+    m, k = x.shape
+    if m != k or not can_use_symm_triton(x, min_dim=1):
+        return torch.addmm(x, b_mat, x, beta=beta)
+    if out is None:
+        out = torch.empty((m, m), device=x.device, dtype=x.dtype)
+
+    def grid(meta):
+        return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(m, meta["BLOCK_M"]))
+
+    _skew_addmm_kernel[grid](
+        b_mat,
+        x,
+        out,
+        m,
+        k,
+        b_mat.stride(0),
+        b_mat.stride(1),
+        x.stride(0),
+        x.stride(1),
+        out.stride(0),
+        out.stride(1),
+        float(beta),
     )
     return out
