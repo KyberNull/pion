@@ -4,6 +4,10 @@ Eliminates eager PyTorch ``int64`` temporaries (from ``indices.long()`` and
 ``torch.searchsorted``) and fuses dequantize -> EMA -> block absmax -> codebook
 search -> stochastic rounding -> repack into a single SRAM pass per block.
 
+Processes multiple quantization blocks per CTA (``ROWS_PER_CTA``) using a 2D
+tile so even small 4-bit blocks (e.g. ``period=64`` -> 32 pairs) achieve full
+warp utilization with dramatically fewer CTA launches.
+
 No GPU-specific constants are hardcoded: block tiling uses
 ``triton.next_power_of_2`` directly from the runtime block period. Gracefully
 falls back to pure PyTorch when Triton is unavailable, inputs are on CPU, or
@@ -26,7 +30,6 @@ except ImportError:  # pragma: no cover
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
     TRITON_AVAILABLE = False
-
 
 _TRITON_DRIVER_OK: Optional[bool] = None
 
@@ -66,6 +69,13 @@ def can_use_triton(
     return True
 
 
+def _rows_per_cta(block_cols: int) -> int:
+    """Choose a power-of-2 number of blocks per CTA targeting ~256 active lanes."""
+    if block_cols >= 256:
+        return 1
+    return min(16, max(1, 256 // block_cols))
+
+
 if TRITON_AVAILABLE:
 
     @triton.jit
@@ -91,7 +101,6 @@ if TRITON_AVAILABLE:
             lo = tl.where(go_right, mid + 1, lo)
             hi = tl.where(go_right, hi, mid)
 
-        # Now lo is the first index with cb[lo] >= val (clamped to [0, K-1])
         idx_hi = tl.minimum(lo, K - 1)
         idx_lo = tl.maximum(idx_hi - 1, 0)
         c_lo = tl.load(cb_ptr + idx_lo)
@@ -117,11 +126,13 @@ if TRITON_AVAILABLE:
         cb_ptr,
         grad_ptr,
         out_ptr,
+        num_blocks,
         beta1,
         one_minus_beta1,
         seed,
         period: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
         K: tl.constexpr,
         N_STEPS: tl.constexpr,
         IS_INIT: tl.constexpr,
@@ -129,23 +140,26 @@ if TRITON_AVAILABLE:
         WRITE_OUT: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_SIZE)
-        mask = offs < period
-        global_offs = pid * period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_SIZE)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < period
+        mask = row_mask[:, None] & col_mask[None, :]
+        global_offs = row_ids[:, None] * period + col_offs[None, :]
 
         g = tl.load(grad_ptr + global_offs, mask=mask, other=0.0).to(tl.float32)
         if IS_INIT:
             new_m = one_minus_beta1 * g
         else:
             old_idx = tl.load(idx_ptr + global_offs, mask=mask, other=0).to(tl.int32)
-            old_scale = tl.load(scale_ptr + pid).to(tl.float32)
-            old_m = tl.load(cb_ptr + old_idx, mask=mask, other=0.0) * old_scale
+            old_scale = tl.load(scale_ptr + row_ids, mask=row_mask, other=0.0).to(tl.float32)
+            old_m = tl.load(cb_ptr + old_idx, mask=mask, other=0.0) * old_scale[:, None]
             new_m = beta1 * old_m + one_minus_beta1 * g
 
         abs_m = tl.where(mask, tl.abs(new_m), 0.0)
-        new_scale = tl.max(abs_m, axis=0)
+        new_scale = tl.max(abs_m, axis=1)
         inv_scale = tl.where(new_scale > 0.0, 1.0 / tl.maximum(new_scale, 1e-38), 0.0)
-        norm = tl.minimum(tl.maximum(new_m * inv_scale, -1.0), 1.0)
+        norm = tl.minimum(tl.maximum(new_m * inv_scale[:, None], -1.0), 1.0)
 
         chosen_idx, chosen_c = _cb_search_and_quant(
             norm,
@@ -158,11 +172,11 @@ if TRITON_AVAILABLE:
         )
 
         tl.store(idx_ptr + global_offs, chosen_idx.to(tl.uint8), mask=mask)
-        tl.store(scale_ptr + pid, new_scale)
+        tl.store(scale_ptr + row_ids, new_scale, mask=row_mask)
         if WRITE_OUT:
             tl.store(
                 out_ptr + global_offs,
-                (chosen_c * new_scale).to(out_ptr.dtype.element_ty),
+                (chosen_c * new_scale[:, None]).to(out_ptr.dtype.element_ty),
                 mask=mask,
             )
 
@@ -173,22 +187,27 @@ if TRITON_AVAILABLE:
         cb_ptr,
         grad_ptr,
         out_ptr,
+        num_blocks,
         beta1,
         one_minus_beta1,
         seed,
         half_period: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
         K: tl.constexpr,
         N_STEPS: tl.constexpr,
         IS_INIT: tl.constexpr,
         STOCHASTIC: tl.constexpr,
         WRITE_OUT: tl.constexpr,
     ):
-        """Pair-per-thread 4-bit kernel: each lane processes (even, odd) elements."""
+        """Multi-row pair-per-thread 4-bit kernel: each lane processes (even, odd) elements."""
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_HALF)
-        mask = offs < half_period
-        byte_offs = pid * half_period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_HALF)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < half_period
+        mask = row_mask[:, None] & col_mask[None, :]
+        byte_offs = row_ids[:, None] * half_period + col_offs[None, :]
         elem_even = byte_offs * 2
         elem_odd = elem_even + 1
 
@@ -202,21 +221,23 @@ if TRITON_AVAILABLE:
             packed_old = tl.load(packed_ptr + byte_offs, mask=mask, other=0).to(tl.int32)
             idx0_old = packed_old & 0x0F
             idx1_old = (packed_old >> 4) & 0x0F
-            old_scale = tl.load(scale_ptr + pid).to(tl.float32)
+            old_scale = tl.load(scale_ptr + row_ids, mask=row_mask, other=0.0).to(tl.float32)
+            os_2d = old_scale[:, None]
             m0 = (
-                beta1 * (tl.load(cb_ptr + idx0_old, mask=mask, other=0.0) * old_scale)
+                beta1 * (tl.load(cb_ptr + idx0_old, mask=mask, other=0.0) * os_2d)
                 + one_minus_beta1 * g0
             )
             m1 = (
-                beta1 * (tl.load(cb_ptr + idx1_old, mask=mask, other=0.0) * old_scale)
+                beta1 * (tl.load(cb_ptr + idx1_old, mask=mask, other=0.0) * os_2d)
                 + one_minus_beta1 * g1
             )
 
         pair_abs = tl.where(mask, tl.maximum(tl.abs(m0), tl.abs(m1)), 0.0)
-        new_scale = tl.max(pair_abs, axis=0)
+        new_scale = tl.max(pair_abs, axis=1)
         inv_scale = tl.where(new_scale > 0.0, 1.0 / tl.maximum(new_scale, 1e-38), 0.0)
-        n0 = tl.minimum(tl.maximum(m0 * inv_scale, -1.0), 1.0)
-        n1 = tl.minimum(tl.maximum(m1 * inv_scale, -1.0), 1.0)
+        is_2d = inv_scale[:, None]
+        n0 = tl.minimum(tl.maximum(m0 * is_2d, -1.0), 1.0)
+        n1 = tl.minimum(tl.maximum(m1 * is_2d, -1.0), 1.0)
 
         idx0, c0 = _cb_search_and_quant(
             n0,
@@ -239,10 +260,19 @@ if TRITON_AVAILABLE:
 
         packed_new = (idx0 | (idx1 << 4)).to(tl.uint8)
         tl.store(packed_ptr + byte_offs, packed_new, mask=mask)
-        tl.store(scale_ptr + pid, new_scale)
+        tl.store(scale_ptr + row_ids, new_scale, mask=row_mask)
         if WRITE_OUT:
-            tl.store(out_ptr + elem_even, (c0 * new_scale).to(out_ptr.dtype.element_ty), mask=mask)
-            tl.store(out_ptr + elem_odd, (c1 * new_scale).to(out_ptr.dtype.element_ty), mask=mask)
+            ns_2d = new_scale[:, None]
+            tl.store(
+                out_ptr + elem_even,
+                (c0 * ns_2d).to(out_ptr.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(
+                out_ptr + elem_odd,
+                (c1 * ns_2d).to(out_ptr.dtype.element_ty),
+                mask=mask,
+            )
 
     @triton.jit
     def _fused_quantize_8bit_kernel(
@@ -250,22 +280,27 @@ if TRITON_AVAILABLE:
         idx_ptr,
         scale_ptr,
         cb_ptr,
+        num_blocks,
         seed,
         period: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
         K: tl.constexpr,
         N_STEPS: tl.constexpr,
         STOCHASTIC: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_SIZE)
-        mask = offs < period
-        global_offs = pid * period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_SIZE)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < period
+        mask = row_mask[:, None] & col_mask[None, :]
+        global_offs = row_ids[:, None] * period + col_offs[None, :]
 
         x = tl.load(x_ptr + global_offs, mask=mask, other=0.0).to(tl.float32)
-        new_scale = tl.max(tl.where(mask, tl.abs(x), 0.0), axis=0)
+        new_scale = tl.max(tl.where(mask, tl.abs(x), 0.0), axis=1)
         inv_scale = tl.where(new_scale > 0.0, 1.0 / tl.maximum(new_scale, 1e-38), 0.0)
-        norm = tl.minimum(tl.maximum(x * inv_scale, -1.0), 1.0)
+        norm = tl.minimum(tl.maximum(x * inv_scale[:, None], -1.0), 1.0)
 
         chosen_idx, _ = _cb_search_and_quant(
             norm,
@@ -277,7 +312,7 @@ if TRITON_AVAILABLE:
             STOCHASTIC=STOCHASTIC,
         )
         tl.store(idx_ptr + global_offs, chosen_idx.to(tl.uint8), mask=mask)
-        tl.store(scale_ptr + pid, new_scale)
+        tl.store(scale_ptr + row_ids, new_scale, mask=row_mask)
 
     @triton.jit
     def _fused_quantize_4bit_kernel(
@@ -285,27 +320,33 @@ if TRITON_AVAILABLE:
         packed_ptr,
         scale_ptr,
         cb_ptr,
+        num_blocks,
         seed,
         half_period: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
         K: tl.constexpr,
         N_STEPS: tl.constexpr,
         STOCHASTIC: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_HALF)
-        mask = offs < half_period
-        byte_offs = pid * half_period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_HALF)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < half_period
+        mask = row_mask[:, None] & col_mask[None, :]
+        byte_offs = row_ids[:, None] * half_period + col_offs[None, :]
         elem_even = byte_offs * 2
         elem_odd = elem_even + 1
 
         x0 = tl.load(x_ptr + elem_even, mask=mask, other=0.0).to(tl.float32)
         x1 = tl.load(x_ptr + elem_odd, mask=mask, other=0.0).to(tl.float32)
         pair_abs = tl.where(mask, tl.maximum(tl.abs(x0), tl.abs(x1)), 0.0)
-        new_scale = tl.max(pair_abs, axis=0)
+        new_scale = tl.max(pair_abs, axis=1)
         inv_scale = tl.where(new_scale > 0.0, 1.0 / tl.maximum(new_scale, 1e-38), 0.0)
-        n0 = tl.minimum(tl.maximum(x0 * inv_scale, -1.0), 1.0)
-        n1 = tl.minimum(tl.maximum(x1 * inv_scale, -1.0), 1.0)
+        is_2d = inv_scale[:, None]
+        n0 = tl.minimum(tl.maximum(x0 * is_2d, -1.0), 1.0)
+        n1 = tl.minimum(tl.maximum(x1 * is_2d, -1.0), 1.0)
 
         idx0, _ = _cb_search_and_quant(
             n0,
@@ -326,7 +367,7 @@ if TRITON_AVAILABLE:
             STOCHASTIC=STOCHASTIC,
         )
         tl.store(packed_ptr + byte_offs, (idx0 | (idx1 << 4)).to(tl.uint8), mask=mask)
-        tl.store(scale_ptr + pid, new_scale)
+        tl.store(scale_ptr + row_ids, new_scale, mask=row_mask)
 
     @triton.jit
     def _fused_dequantize_8bit_kernel(
@@ -334,17 +375,22 @@ if TRITON_AVAILABLE:
         scale_ptr,
         cb_ptr,
         out_ptr,
+        num_blocks,
         period: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_SIZE)
-        mask = offs < period
-        global_offs = pid * period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_SIZE)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < period
+        mask = row_mask[:, None] & col_mask[None, :]
+        global_offs = row_ids[:, None] * period + col_offs[None, :]
 
         idx = tl.load(idx_ptr + global_offs, mask=mask, other=0).to(tl.int32)
-        scale = tl.load(scale_ptr + pid).to(tl.float32)
-        val = tl.load(cb_ptr + idx, mask=mask, other=0.0) * scale
+        scale = tl.load(scale_ptr + row_ids, mask=row_mask, other=0.0).to(tl.float32)
+        val = tl.load(cb_ptr + idx, mask=mask, other=0.0) * scale[:, None]
         tl.store(out_ptr + global_offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
@@ -353,22 +399,28 @@ if TRITON_AVAILABLE:
         scale_ptr,
         cb_ptr,
         out_ptr,
+        num_blocks,
         half_period: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
+        ROWS_PER_CTA: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_HALF)
-        mask = offs < half_period
-        byte_offs = pid * half_period + offs
+        row_ids = pid * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        col_offs = tl.arange(0, BLOCK_HALF)
+        row_mask = row_ids < num_blocks
+        col_mask = col_offs < half_period
+        mask = row_mask[:, None] & col_mask[None, :]
+        byte_offs = row_ids[:, None] * half_period + col_offs[None, :]
         elem_even = byte_offs * 2
         elem_odd = elem_even + 1
 
         packed = tl.load(packed_ptr + byte_offs, mask=mask, other=0).to(tl.int32)
         idx0 = packed & 0x0F
         idx1 = (packed >> 4) & 0x0F
-        scale = tl.load(scale_ptr + pid).to(tl.float32)
-        v0 = tl.load(cb_ptr + idx0, mask=mask, other=0.0) * scale
-        v1 = tl.load(cb_ptr + idx1, mask=mask, other=0.0) * scale
+        scale = tl.load(scale_ptr + row_ids, mask=row_mask, other=0.0).to(tl.float32)
+        s_2d = scale[:, None]
+        v0 = tl.load(cb_ptr + idx0, mask=mask, other=0.0) * s_2d
+        v1 = tl.load(cb_ptr + idx1, mask=mask, other=0.0) * s_2d
         tl.store(out_ptr + elem_even, v0.to(out_ptr.dtype.element_ty), mask=mask)
         tl.store(out_ptr + elem_odd, v1.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -404,17 +456,21 @@ def fused_ema_quantize_triton(
     if bits == 4:
         half_period = period // 2
         block_half = triton.next_power_of_2(half_period)
-        _fused_ema_quantize_4bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_half)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_ema_quantize_4bit_kernel[grid](
             indices,
             scales,
             cb_c,
             g_c,
             out_buf,
+            num_blocks,
             float(beta1),
             float(1.0 - beta1),
             int(seed),
             half_period=half_period,
             BLOCK_HALF=block_half,
+            ROWS_PER_CTA=rows_per_cta,
             K=k_levels,
             N_STEPS=n_steps,
             IS_INIT=is_init,
@@ -423,17 +479,21 @@ def fused_ema_quantize_triton(
         )
     else:
         block_size = triton.next_power_of_2(period)
-        _fused_ema_quantize_8bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_size)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_ema_quantize_8bit_kernel[grid](
             indices,
             scales,
             cb_c,
             g_c,
             out_buf,
+            num_blocks,
             float(beta1),
             float(1.0 - beta1),
             int(seed),
             period=period,
             BLOCK_SIZE=block_size,
+            ROWS_PER_CTA=rows_per_cta,
             K=k_levels,
             N_STEPS=n_steps,
             IS_INIT=is_init,
@@ -471,28 +531,36 @@ def fused_quantize_triton(
     if bits == 4:
         half_period = period // 2
         block_half = triton.next_power_of_2(half_period)
-        _fused_quantize_4bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_half)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_quantize_4bit_kernel[grid](
             x_c,
             indices_out,
             scales_out,
             cb_c,
+            num_blocks,
             int(seed),
             half_period=half_period,
             BLOCK_HALF=block_half,
+            ROWS_PER_CTA=rows_per_cta,
             K=k_levels,
             N_STEPS=n_steps,
             STOCHASTIC=stochastic_rounding,
         )
     else:
         block_size = triton.next_power_of_2(period)
-        _fused_quantize_8bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_size)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_quantize_8bit_kernel[grid](
             x_c,
             indices_out,
             scales_out,
             cb_c,
+            num_blocks,
             int(seed),
             period=period,
             BLOCK_SIZE=block_size,
+            ROWS_PER_CTA=rows_per_cta,
             K=k_levels,
             N_STEPS=n_steps,
             STOCHASTIC=stochastic_rounding,
@@ -519,22 +587,30 @@ def fused_dequantize_triton(
     if bits == 4:
         half_period = period // 2
         block_half = triton.next_power_of_2(half_period)
-        _fused_dequantize_4bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_half)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_dequantize_4bit_kernel[grid](
             indices.contiguous(),
             scales.contiguous(),
             cb_c,
             out,
+            num_blocks,
             half_period=half_period,
             BLOCK_HALF=block_half,
+            ROWS_PER_CTA=rows_per_cta,
         )
     else:
         block_size = triton.next_power_of_2(period)
-        _fused_dequantize_8bit_kernel[(num_blocks,)](
+        rows_per_cta = _rows_per_cta(block_size)
+        grid = (triton.cdiv(num_blocks, rows_per_cta),)
+        _fused_dequantize_8bit_kernel[grid](
             indices.contiguous(),
             scales.contiguous(),
             cb_c,
             out,
+            num_blocks,
             period=period,
             BLOCK_SIZE=block_size,
+            ROWS_PER_CTA=rows_per_cta,
         )
     return out
