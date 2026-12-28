@@ -516,3 +516,49 @@ def test_matrix_exp_truncated_skew_shortcut_gpu_parity() -> None:
     ref_r = matrix_exp_truncated(a, degree=2, right_mult=w.t(), is_skew=False)
     got_r = matrix_exp_truncated(a, degree=2, right_mult=w.t(), is_skew=True)
     assert torch.allclose(got_r, ref_r, atol=5e-3, rtol=2e-2)
+
+
+def test_fp8_newton_schulz_and_pion_gpu_parity() -> None:
+    from pion._fp8 import can_use_fp8
+    from pion._functional import newton_schulz
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    torch.manual_seed(24)
+    g = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+    g = 0.5 * (g - g.t())
+    if not can_use_fp8(g):
+        pytest.skip("FP8 Tensor Cores unavailable on this GPU")
+
+    u_ref = newton_schulz(g, steps=3, is_skew=True, use_fp8=False)
+    u_fp8 = newton_schulz(g, steps=3, is_skew=True, use_fp8=True)
+    cos_sim = float(
+        torch.nn.functional.cosine_similarity(
+            u_ref.float().reshape(-1), u_fp8.float().reshape(-1), dim=0
+        ).item()
+    )
+    assert cos_sim > 0.98, f"FP8 NS cos_sim={cos_sim:.4f}"
+    assert torch.allclose(u_fp8 + u_fp8.t(), torch.zeros_like(u_fp8), atol=0.0, rtol=0.0)
+
+    w0 = torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16)
+    s0 = torch.linalg.svdvals(w0.float())
+    p = nn.Parameter(w0.clone())
+    opt = Pion(
+        [p],
+        lr=5e-3,
+        momentum="msign",
+        update_side="min",
+        ns_mode="polar_express",
+        ns_steps=3,
+        ns_use_bf16=True,
+        use_fp8=True,
+    )
+    for _ in range(3):
+        p.grad = torch.randn_like(p)
+        opt.step()
+
+    assert torch.isfinite(p.data).all()
+    s_after = torch.linalg.svdvals(p.data.float())
+    rel_err = float((s_after - s0).norm().item() / s0.norm().item())
+    assert rel_err < 1e-3, f"FP8 Pion spectral drift={rel_err:.2e}"
